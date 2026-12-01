@@ -1,5 +1,6 @@
 import {
   type ButtonHTMLAttributes,
+  type MutableRefObject,
   forwardRef,
   useMemo,
   useRef,
@@ -9,39 +10,32 @@ import {
 import { useStore } from "@nanostores/react";
 import { DotIcon, PlusIcon, TrashIcon } from "@webstudio-is/icons";
 import {
-  PanelContent,
   Box,
   Button,
   cssVar,
   declareCssVar,
+  InfoTooltip,
   InteractiveListArrowFocus,
   InteractiveListItem,
-  DialogTitleActions,
   DialogClose,
-  DialogTitle,
   FloatingPanel,
   Flex,
   Label,
   ScrollAreaNative,
   SmallIconButton,
+  SplitView,
   Text,
   Tooltip,
   InputErrorsTooltip,
-  InfoTooltip,
   theme,
 } from "@webstudio-is/design-system";
 import { getExpressionIdentifiers } from "@webstudio-is/expression";
 import { getExpressionErrorMessages } from "@webstudio-is/project-build/runtime";
 import { $isDesignMode } from "~/shared/nano-states";
-import {
-  computeExpressionWithinScope,
-  encodeDataVariableName,
-} from "@webstudio-is/project-build/runtime";
-import {
-  ExpressionEditor,
-  formatValuePreview,
-  type EditorApi,
-} from "./expression-editor";
+import { $hasPendingResources } from "~/shared/resources";
+import { computeExpressionWithinScope } from "@webstudio-is/project-build/runtime";
+import { ExpressionEditor, type EditorApi } from "./expression-editor";
+import { BindingDataTree } from "./binding-data-tree";
 import { normalizeEditorValue } from "~/shared/code-editor-base";
 import { useAsyncValue } from "~/shared/use-async-value";
 
@@ -50,11 +44,18 @@ export const evaluateExpressionWithinScope = async (
   scope: Record<string, unknown>
 ) => computeExpressionWithinScope(expression, scope);
 
+const panelHeaderCss = {
+  paddingInline: theme.panel.paddingInline,
+  paddingTop: theme.panel.paddingBlock,
+  flexShrink: 0,
+};
+
 const BindingPanel = ({
   scope,
   aliases,
   valueError,
   value,
+  savePendingChangesRef,
   onChange,
   onSave,
 }: {
@@ -62,19 +63,66 @@ const BindingPanel = ({
   aliases: Map<string, string>;
   valueError?: string;
   value?: string;
+  savePendingChangesRef?: MutableRefObject<(() => void) | undefined>;
   onChange: () => void;
   onSave: (value: string, invalid: boolean) => void;
 }) => {
   const editorApiRef = useRef<undefined | EditorApi>(undefined);
+  const variableListRef = useRef<HTMLDivElement>(null);
   const normalizedValue = normalizeEditorValue(value);
   const [expression, setExpression] = useState(normalizedValue);
+  const latestExpressionRef = useRef(expression);
   const usedIdentifiers = useMemo(
     () => getExpressionIdentifiers(normalizedValue),
     [normalizedValue]
   );
   const [errorsCount, setErrorsCount] = useState<number>(0);
   const [touched, setTouched] = useState(false);
-  const scopeEntries = Object.entries(scope);
+  const hasPendingResources = useStore($hasPendingResources);
+  // Match ExpressionEditor's shadowing behavior when multiple scope entries
+  // share the same display alias (e.g. global system and a page/user system).
+  const scopeEntries = useMemo(() => {
+    const entriesByName = new Map<string, [string, unknown]>();
+    for (const entry of Object.entries(scope)) {
+      const name = aliases.get(entry[0]) ?? entry[0];
+      entriesByName.set(name, entry);
+    }
+    return Array.from(entriesByName.values());
+  }, [scope, aliases]);
+  const [selectedVariableId, setSelectedVariableId] = useState<
+    string | undefined
+  >(() => {
+    for (const [identifier] of scopeEntries) {
+      if (usedIdentifiers.has(identifier)) {
+        return identifier;
+      }
+    }
+    for (const usedIdentifier of usedIdentifiers) {
+      const usedName = aliases.get(usedIdentifier);
+      if (usedName === undefined) {
+        continue;
+      }
+      const matchingEntry = scopeEntries.find(
+        ([identifier]) => (aliases.get(identifier) ?? identifier) === usedName
+      );
+      if (matchingEntry !== undefined) {
+        return matchingEntry[0];
+      }
+    }
+    return scopeEntries[0]?.[0];
+  });
+
+  const activeVariableId =
+    selectedVariableId !== undefined &&
+    scopeEntries.some(([identifier]) => identifier === selectedVariableId)
+      ? selectedVariableId
+      : scopeEntries[0]?.[0];
+  const activeVariableName =
+    activeVariableId !== undefined
+      ? (aliases.get(activeVariableId) ?? activeVariableId)
+      : undefined;
+  const activeVariableValue =
+    activeVariableId !== undefined ? scope[activeVariableId] : undefined;
 
   const validate = (expression: string) => {
     const errors = getExpressionErrorMessages({
@@ -86,118 +134,174 @@ const BindingPanel = ({
   };
 
   const updateExpression = (newExpression: string) => {
+    latestExpressionRef.current = newExpression;
     setExpression(newExpression);
     onChange();
     validate(newExpression);
   };
 
+  if (savePendingChangesRef) {
+    savePendingChangesRef.current = () => {
+      const current = latestExpressionRef.current;
+      onSave(current, validate(current));
+      setTouched(true);
+    };
+  }
+
   return (
-    <ScrollAreaNative
-      css={{
-        display: "flex",
-        flexDirection: "column",
-        // The floating panel includes a border, so its content is narrower
-        // than the sidebar width. A fixed sidebar width overflows the dialog
-        // itself and makes its title scroll horizontally.
-        width: "100%",
-        minWidth: 0,
-        overflowX: "hidden",
-      }}
-    >
-      <Box css={{ paddingBottom: theme.spacing[5] }}>
-        <PanelContent as={Flex} gap="1">
-          <Text variant="labels">Variables</Text>
-          <InfoTooltip
-            label="About available variables"
-            content={
-              "Click on the available variables in this scope to insert them into the Expression Editor."
-            }
-          />
-        </PanelContent>
-        {scopeEntries.length === 0 && (
-          <Flex justify="center" align="center" css={{ py: theme.spacing[5] }}>
-            <Text variant="labels" align="center">
-              No variables available
-            </Text>
-          </Flex>
-        )}
-        <ScrollAreaNative css={{ maxHeight: theme.spacing[25] }}>
-          <InteractiveListArrowFocus>
-            {scopeEntries.map(([identifier, value], index) => {
-              const name = aliases.get(identifier);
-              const label =
-                value === undefined
-                  ? name
-                  : `${name}: ${formatValuePreview(value)}`;
-              return (
-                <InteractiveListItem
-                  key={identifier}
-                  id={identifier}
-                  index={index}
-                  label={<Label truncate>{label}</Label>}
-                  // mark all variables used in expression as selected
-                  active={usedIdentifiers.has(identifier)}
-                  // convert variable to expression
-                  onClick={() => {
-                    if (name) {
-                      const nameIdentifier = encodeDataVariableName(name);
-                      editorApiRef.current?.replaceSelection(nameIdentifier);
-                    }
-                  }}
-                  // expression editor blur is fired after pointer down even
-                  // preventing it allows to not trigger validation
-                  // and flickering error tooltip
-                  onPointerDown={(event) => {
-                    event.preventDefault();
-                  }}
-                />
-              );
-            })}
-          </InteractiveListArrowFocus>
-        </ScrollAreaNative>
-      </Box>
-      <PanelContent as={Flex} gap="1">
-        <Text variant="labels">Expression editor</Text>
-        <InfoTooltip
-          label="About the expression editor"
-          content={
-            <Text>
-              Use JavaScript syntax to access variables along with comparison
-              and arithmetic operators.
-              <br />
-              Use the dot notation to access nested object values:
-              <Text variant="mono">Variable.nested.value</Text>
-            </Text>
-          }
-        />
-      </PanelContent>
-      <PanelContent as={Box} css={{ pt: 0 }}>
-        <InputErrorsTooltip
-          errors={valueError === undefined ? undefined : [valueError]}
+    <SplitView
+      defaultSize={{ value: 240, unit: "px" }}
+      minimumStartSize={180}
+      minimumEndSize={280}
+      separatorLabel="Resize panels"
+      start={
+        <Flex
+          direction="column"
+          css={{
+            width: "100%",
+            height: "100%",
+            minWidth: 0,
+            minHeight: 0,
+          }}
         >
-          <ExpressionEditor
-            editorApiRef={editorApiRef}
-            scope={scope}
-            aliases={aliases}
-            color={
-              (touched && errorsCount > 0) || valueError !== undefined
-                ? "error"
-                : undefined
-            }
-            autoFocus={true}
-            value={expression}
-            onChange={(value) => {
-              updateExpression(value);
-              setTouched(false);
+          <Box css={panelHeaderCss}>
+            <Text variant="labels">Variables</Text>
+          </Box>
+          <ScrollAreaNative
+            css={{
+              display: "flex",
+              flexDirection: "column",
+              flex: "1 1 0%",
+              width: "100%",
+              minWidth: 0,
+              minHeight: 0,
+              overflowX: "hidden",
             }}
-            onChangeComplete={(value) => {
-              onSave(value, validate(value));
-              setTouched(true);
+          >
+            {scopeEntries.length === 0 ? (
+              <Flex
+                justify="center"
+                align="center"
+                css={{ height: "100%", padding: theme.spacing[5] }}
+              >
+                <Text variant="labels" color="subtle" align="center">
+                  No variables available
+                </Text>
+              </Flex>
+            ) : (
+              <Box
+                ref={variableListRef}
+                css={{
+                  paddingTop: theme.spacing[3],
+                  paddingBottom: theme.spacing[5],
+                }}
+              >
+                <InteractiveListArrowFocus>
+                  {scopeEntries.map(([identifier], index) => {
+                    const name = aliases.get(identifier) ?? identifier;
+                    return (
+                      <InteractiveListItem
+                        key={identifier}
+                        id={identifier}
+                        index={index}
+                        label={<Label truncate>{name}</Label>}
+                        active={activeVariableId === identifier}
+                        onClick={() => {
+                          setSelectedVariableId(identifier);
+                        }}
+                      />
+                    );
+                  })}
+                </InteractiveListArrowFocus>
+              </Box>
+            )}
+          </ScrollAreaNative>
+        </Flex>
+      }
+      end={
+        <Flex direction="column" css={{ height: "100%", minHeight: 0 }}>
+          <Box css={panelHeaderCss}>
+            <Text variant="labels">Value explorer</Text>
+          </Box>
+          <Flex direction="column" css={{ flex: "1 1 0%", minHeight: 0 }}>
+            <BindingDataTree
+              variableId={activeVariableId}
+              variableName={activeVariableName}
+              aliases={aliases}
+              value={activeVariableValue}
+              expression={expression}
+              hasVariables={scopeEntries.length > 0}
+              isLoading={hasPendingResources}
+              onSelectPath={(path) => {
+                editorApiRef.current?.replaceSelection(path);
+              }}
+            />
+          </Flex>
+          <Box
+            css={{
+              flex: "0 0 30%",
+              minHeight: theme.spacing[20],
+              borderTop: `1px solid ${cssVar("--border-default")}`,
+              padding: theme.panel.padding,
+              boxSizing: "border-box",
+              display: "grid",
+              gridTemplateRows: "auto minmax(0, 1fr)",
+              rowGap: theme.spacing[3],
+              "& > div": { height: "100%", minHeight: 0 },
             }}
-          />
-        </InputErrorsTooltip>
-      </PanelContent>
-    </ScrollAreaNative>
+          >
+            <Flex align="center" gap="1">
+              <Text variant="labels">Expression editor</Text>
+              <InfoTooltip
+                label="About the expression editor"
+                content={
+                  <Text>
+                    Use JavaScript syntax to access variables along with
+                    comparison and arithmetic operators.
+                    <br />
+                    Use the dot notation to access nested object values:
+                    <Text variant="mono">Variable.nested.value</Text>
+                  </Text>
+                }
+              />
+            </Flex>
+            <InputErrorsTooltip
+              errors={valueError === undefined ? undefined : [valueError]}
+            >
+              <ExpressionEditor
+                editorApiRef={editorApiRef}
+                scope={scope}
+                aliases={aliases}
+                size="full"
+                maximizable={false}
+                color={
+                  (touched && errorsCount > 0) || valueError !== undefined
+                    ? "error"
+                    : undefined
+                }
+                autoFocus={true}
+                value={expression}
+                onChange={(value) => {
+                  updateExpression(value);
+                  setTouched(false);
+                }}
+                onChangeComplete={(value, event) => {
+                  // Keep editing state intact when moving focus to the variable list to preview data.
+                  if (
+                    event?.relatedTarget instanceof Node &&
+                    variableListRef.current?.contains(event.relatedTarget)
+                  ) {
+                    return;
+                  }
+                  onSave(value, validate(value));
+                  setTouched(true);
+                }}
+              />
+            </InputErrorsTooltip>
+          </Box>
+        </Flex>
+      }
+    />
   );
 };
 
@@ -210,6 +314,7 @@ export const BindingControl = ({ children }: { children: ReactNode }) => {
     <Box
       css={{
         position: "relative",
+        isolation: "isolate",
         "&:hover": { [bindingOpacityProperty]: 1 },
       }}
     >
@@ -331,6 +436,7 @@ export const BindingPopover = ({
   const [isOpen, onOpenChange] = useState(false);
   const hasUnsavedChange = useRef<boolean>(false);
   const preventedClosing = useRef<boolean>(false);
+  const savePendingChangesRef = useRef<(() => void) | undefined>(undefined);
   const isDesignMode = useStore($isDesignMode);
   const normalizedValue = normalizeEditorValue(value);
   const evaluatedValue = useAsyncValue(
@@ -344,8 +450,11 @@ export const BindingPopover = ({
   }
   return (
     <FloatingPanel
-      placement="left-start"
-      anchor="trigger"
+      maximizable
+      resize="both"
+      placement="center"
+      width={740}
+      height={560}
       open={isOpen}
       onOpenChange={(newOpen) => {
         // handle special case for popover close
@@ -354,50 +463,42 @@ export const BindingPopover = ({
           if (hasUnsavedChange.current) {
             // schedule closing after saving
             preventedClosing.current = true;
+            savePendingChangesRef.current?.();
             return;
           }
           preventedClosing.current = false;
         }
         onOpenChange(newOpen);
       }}
-      title={
-        <DialogTitle
-          suffix={
-            <DialogTitleActions>
-              <Tooltip content="Reset binding" side="bottom">
-                {/* automatically close popover when remove expression */}
-                <DialogClose>
-                  <Button
-                    aria-label="Reset binding"
-                    prefix={<TrashIcon />}
-                    color="ghost"
-                    disabled={variant === "default" || onRemove === undefined}
-                    onClick={async (event) => {
-                      event.preventDefault();
-                      if (onRemove === undefined) {
-                        return;
-                      }
-                      // inline variables and close dialog
-                      const evaluatedValue =
-                        await evaluateExpressionWithinScope(
-                          normalizedValue,
-                          scope
-                        );
+      title="Binding"
+      titleSuffix={
+        <Tooltip content="Reset binding" side="bottom">
+          {/* automatically close popover when remove expression */}
+          <DialogClose>
+            <Button
+              aria-label="Reset binding"
+              prefix={<TrashIcon />}
+              color="ghost"
+              disabled={variant === "default" || onRemove === undefined}
+              onClick={async (event) => {
+                event.preventDefault();
+                if (onRemove === undefined) {
+                  return;
+                }
+                // inline variables and close dialog
+                const evaluatedValue = await evaluateExpressionWithinScope(
+                  normalizedValue,
+                  scope
+                );
 
-                      onRemove(evaluatedValue);
-                      preventedClosing.current = false;
-                      hasUnsavedChange.current = false;
-                      onOpenChange(false);
-                    }}
-                  />
-                </DialogClose>
-              </Tooltip>
-              <DialogClose />
-            </DialogTitleActions>
-          }
-        >
-          Binding
-        </DialogTitle>
+                onRemove(evaluatedValue);
+                preventedClosing.current = false;
+                hasUnsavedChange.current = false;
+                onOpenChange(false);
+              }}
+            />
+          </DialogClose>
+        </Tooltip>
       }
       content={
         <BindingPanel
@@ -405,6 +506,7 @@ export const BindingPopover = ({
           aliases={aliases}
           valueError={valueError}
           value={normalizedValue}
+          savePendingChangesRef={savePendingChangesRef}
           onChange={() => {
             hasUnsavedChange.current = true;
           }}

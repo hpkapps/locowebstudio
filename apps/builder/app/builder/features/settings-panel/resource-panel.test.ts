@@ -782,11 +782,17 @@ test.each(["sender", "recipients"] as const)(
             ref: (element: HTMLFormElement | null) => {
               formElement = element;
             },
+            "data-ws-managed-form-id": "form",
           },
           createElement("input", {
             type: "hidden",
             name: "name",
             value: "Notify",
+          }),
+          createElement("input", {
+            type: "hidden",
+            name: "contact",
+            value: "contact@example.com",
           }),
           createElement(EmailResourceForm, {
             ref: emailFormRef,
@@ -854,10 +860,9 @@ test.each(["sender", "recipients"] as const)(
     const expression = `${encodeDataVariableName("formData")}.contact`;
     const savedExpression = `${encodeDataVariableId("form-data")}.contact`;
     const modKey = getCodeMirrorModKey();
-    // Replace the default quoted empty string with the Form-scoped variable.
+    // The variable list selects a preview; enter the expression in the editor.
     await act(async () => userEvent.keyboard(`{${modKey}>}a{/${modKey}}`));
-    await act(async () => userEvent.click(formDataVariable));
-    await act(async () => userEvent.keyboard(".contact"));
+    await act(async () => userEvent.keyboard(expression));
     expect(expressionEditor.textContent).toContain(expression);
     const emailSettings = () =>
       JSON.parse(
